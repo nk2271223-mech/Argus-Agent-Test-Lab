@@ -1,0 +1,86 @@
+--- a/argus-lite-experiment/executas/argus-lite/argus_lite_plugin.py
++++ b/argus-lite-experiment/executas/argus-lite/argus_lite_plugin.py
+@@ -1,7 +1,9 @@
+ """Controlled stdio plugin for the argus-lite Anna App."""
+ import json
++import math
+ import sys
+ import urllib.error
++import urllib.parse
+ import urllib.request
+ MANIFEST = {
+     "name": "tool-dev-argus-lite",
+@@ -27,8 +29,9 @@
+                     "action": {"type": "string"},
+                     "simulate_loss": {"type": "boolean"},
+                     "timeout_sec": {"type": "number"},
++                    "payload": {},
+                 },
+-                "required": ["idempotency_key"],
++                "required": ["idempotency_key", "action"],
+             },
+         },
+         {
+@@ -48,14 +51,57 @@
+         return {"success": True, "data": {"pong": True}}
+     if method == "execute_resource":
+         server_url = args.get("server_url", "http://127.0.0.1:4022")
++        if not isinstance(server_url, str) or not server_url.strip():
++            return {"success": False, "error": "server_url must be a non-empty HTTP(S) URL"}
++        try:
++            parsed_url = urllib.parse.urlsplit(server_url)
++            hostname = parsed_url.hostname
++            parsed_url.port
++        except ValueError:
++            return {"success": False, "error": "server_url is invalid"}
++        if parsed_url.scheme not in ("http", "https") or not hostname:
++            return {"success": False, "error": "server_url must be a valid HTTP(S) URL"}
++
++        idempotency_key = args.get("idempotency_key")
++        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
++            return {"success": False, "error": "A non-empty idempotency_key is required"}
++
++        action = args.get("action")
++        if not isinstance(action, str) or not action.strip():
++            return {"success": False, "error": "A non-empty action is required"}
++
++        simulate_loss = args.get("simulate_loss", False)
++        if not isinstance(simulate_loss, bool):
++            return {"success": False, "error": "simulate_loss must be a boolean"}
++
++        timeout_value = args.get("timeout_sec", 3.0)
++        try:
++            timeout = float(timeout_value)
++        except (TypeError, ValueError, OverflowError):
++            return {
++                "success": False,
++                "error": "timeout_sec must be a finite number between 0.1 and 60.0",
++            }
++
++        if (
++            isinstance(timeout_value, bool)
++            or not isinstance(timeout_value, (int, float))
++            or not math.isfinite(timeout)
++            or not 0.1 <= timeout <= 60.0
++        ):
++            return {
++                "success": False,
++                "error": "timeout_sec must be a finite number between 0.1 and 60.0",
++            }
++
+         payload = {
+-            "idempotency_key": args.get("idempotency_key"),
+-            "action": args.get("action", "default"),
+-            "simulate_loss": bool(args.get("simulate_loss", False)),
++            "idempotency_key": idempotency_key,
++            "action": action,
++            "simulate_loss": simulate_loss,
++            "payload": args.get("payload"),
+         }
+-        timeout = float(args.get("timeout_sec", 3.0))
+         req = urllib.request.Request(
+-            f"{server_url}/execute",
++            f"{server_url.rstrip('/')}/execute",
+             data=json.dumps(payload).encode("utf-8"),
+             headers={"Content-Type": "application/json"},
+             method="POST",

@@ -1,0 +1,130 @@
+--- a/argus-lite-experiment/server.py
++++ b/argus-lite-experiment/server.py
+@@ -7,7 +7,9 @@
+ - Exposes /stats and /reset for verification
+ """
+ import http.server
++import hashlib
+ import json
++import socket
+ import socketserver
+ import sys
+ HOST = "127.0.0.1"
+@@ -54,16 +56,85 @@
+             self.wfile.write(b'{"status":"reset"}')
+             return
+         if self.path == "/execute":
+-            content_length = int(self.headers.get("Content-Length", 0))
+-            raw_body = self.rfile.read(content_length)
+             try:
+-                data = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+-            except Exception:
+-                data = {}
++                content_length = int(self.headers.get("Content-Length", 0))
++            except (TypeError, ValueError):
++                content_length = 0
++
++            raw_body = self.rfile.read(content_length) if content_length > 0 else b""
++            if not raw_body:
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"Request body is required"}')
++                return
++
++            try:
++                data = json.loads(raw_body.decode("utf-8"))
++            except (UnicodeDecodeError, json.JSONDecodeError):
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"Invalid JSON"}')
++                return
++
++            if not isinstance(data, dict):
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"JSON body must be an object"}')
++                return
++
++            key = data.get("idempotency_key")
++            action = data.get("action")
++            payload = data.get("payload")
++            simulate_loss = data.get("simulate_loss", False)
++
++            if not isinstance(key, str) or not key.strip():
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"A non-empty idempotency_key is required"}')
++                return
++
++            if not isinstance(action, str) or not action.strip():
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"A non-empty action is required"}')
++                return
++
++            if not isinstance(simulate_loss, bool):
++                self.send_response(400)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"simulate_loss must be a boolean"}')
++                return
++
++            operation = {
++                "idempotency_key": key,
++                "action": action,
++                "payload": payload,
++            }
++            operation_digest = hashlib.sha256(
++                json.dumps(
++                    operation,
++                    sort_keys=True,
++                    separators=(",", ":"),
++                    ensure_ascii=False,
++                ).encode("utf-8")
++            ).hexdigest()
++
++            existing = Metrics.executed_keys.get(key)
++            if existing is not None and existing["digest"] != operation_digest:
++                self.send_response(409)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"error":"Idempotency key already used for a different operation"}')
++                return
++
+             Metrics.request_count += 1
+-            key = data.get("idempotency_key", f"req-{Metrics.request_count}")
+-            simulate_loss = data.get("simulate_loss", False)
+-            if key in Metrics.executed_keys:
++            if existing is not None:
+                 # Idempotent deduplication: operation not executed again
+                 resp = {
+                     "status": "reused",
+@@ -80,15 +151,20 @@
+             Metrics.execution_count += 1
+             Metrics.executed_keys[key] = {
+                 "execution_seq": Metrics.execution_count,
+-                "payload": data.get("action", "default_action"),
++                "action": action,
++                "payload": payload,
++                "digest": operation_digest,
+             }
+             if simulate_loss:
+                 # Simulate response loss after execution: close connection abruptly
+                 self.close_connection = True
+                 try:
+-                    self.connection.shutdown(http.server.socket.SHUT_RDWR)
++                    self.connection.shutdown(socket.SHUT_RDWR)
++                except OSError:
++                    pass
++                try:
+                     self.connection.close()
+-                except Exception:
++                except OSError:
+                     pass
+                 return
+             resp = {
